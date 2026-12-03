@@ -12,14 +12,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Instalar dependencias
+      - name: Instalar dependencias Python
         run: |
           pip install fastapi uvicorn
-          if ! command -v cloudflared &>/dev/null; then
-            curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-              -o /usr/local/bin/cloudflared
-            chmod +x /usr/local/bin/cloudflared
-          fi
+
+      - name: Instalar Cloudflared (.deb)
+        run: |
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared-linux-amd64.deb
 
       - name: Iniciar Servidor Uvicorn
         env:
@@ -31,7 +31,6 @@ jobs:
           fi
           echo "Token OK (${#SANDBOX_TOKEN} chars, oculto)"
           
-          # Inicia en segundo plano y desvincula del proceso del step
           nohup uvicorn server:app --host 0.0.0.0 --port 8000 > uvicorn.log 2>&1 &
           sleep 3
           
@@ -42,40 +41,34 @@ jobs:
 
       - name: Iniciar Cloudflare Tunnel
         run: |
-          # Inicia en segundo plano
-          nohup cloudflared tunnel --url http://localhost:8000 > tunnel.log 2>&1 &
-          TUNNEL_PID=$!
+          # Usamos /tmp para no ensuciar el repo y --no-autoupdate
+          cloudflared tunnel --url http://localhost:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
           
-          URL=""
-          for i in $(seq 1 30); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -n1 || true)
-            if [ -n "$URL" ]; then
-              break
-            fi
-            sleep 2
-          done
+          # Esperamos 12 segundos fijos
+          sleep 12
           
-          if [ -z "$URL" ]; then
-            echo "ERROR: No se pudo obtener la URL del túnel"
-            cat tunnel.log
+          TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1)
+          
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "❌ No se pudo obtener la URL. Log:"
+            cat /tmp/cloudflared.log
             exit 1
           fi
           
+          echo "TUNNEL_URL=$TUNNEL_URL" >> $GITHUB_ENV
           echo "================================================"
-          echo "TUNEL: $URL"
+          echo "TUNEL: $TUNNEL_URL"
           echo "El TOKEN NO se muestra. Usa el valor del Secret SANDBOX_TOKEN."
-          echo "BASE:  $URL/<TU_TOKEN>"
+          echo "BASE:  $TUNNEL_URL/<TU_TOKEN>"
           echo "================================================"
 
       - name: Mantener Sandbox Activo
         run: |
-          # Este paso solo evita que el job termine prematuramente
           echo "Sandbox listo. Esperando hasta que el job expire o sea cancelado..."
           while true; do
-            sleep 60
-            # Si el proceso muere, el job fallará
+            sleep 30
             if ! pgrep -f "uvicorn server:app" > /dev/null || ! pgrep -f "cloudflared tunnel" > /dev/null; then
-              echo "ERROR: Uvicorn o Cloudflared se detuvieron inesperadamente."
+              echo "❌ ERROR: El servidor o el túnel se detuvieron inesperadamente."
               exit 1
             fi
           done
