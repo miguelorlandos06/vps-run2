@@ -1,0 +1,167 @@
+name: sandbox
+run-name: Sandbox VM (run ${{ github.run_id }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: "Minutos de vida del sandbox (5-340; default 330)"
+        required: false
+        default: "330"
+
+concurrency:
+  group: sandbox-vm
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350            # límite duro (máx. GitHub: 360)
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar dependencias Python
+        run: |
+          pip install --quiet fastapi uvicorn
+
+      - name: Instalar Cloudflared (.deb)
+        run: |
+          wget -q --timeout=30 --tries=3 \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared-linux-amd64.deb
+          cloudflared --version
+
+      - name: Iniciar Servidor Uvicorn
+        env:
+          SANDBOX_TOKEN: ${{ secrets.SANDBOX_TOKEN }}
+        run: |
+          if [ -z "$SANDBOX_TOKEN" ] || [ ${#SANDBOX_TOKEN} -lt 32 ]; then
+            echo "ERROR: SANDBOX_TOKEN no configurado o <32 chars"
+            exit 1
+          fi
+          echo "Token OK (${#SANDBOX_TOKEN} chars, oculto)"
+
+          # --workers 1 es CRÍTICO: las sesiones viven en memoria del proceso
+          nohup python -m uvicorn server:app --host 0.0.0.0 --port 8000 --workers 1 > /tmp/uvicorn.log 2>&1 &
+
+          # Espera activa con ping autenticado (antes: sleep 3 + curl a "/" que siempre daba 404)
+          ok=""
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://localhost:8000/$SANDBOX_TOKEN/ping" || true)
+            [ "$code" = "200" ] && ok=1 && break
+            sleep 1
+          done
+          if [ -z "$ok" ]; then
+            echo "❌ El servidor no respondió /ping en 30s"; cat /tmp/uvicorn.log; exit 1
+          fi
+          echo "✅ Uvicorn listo en :8000 (ping autenticado = 200)"
+
+      - name: Iniciar Cloudflare Tunnel
+        run: |
+          # --protocol http2: evita el reintento QUIC (UDP suele estar bloqueado en runners)
+          cloudflared tunnel --url http://localhost:8000 --no-autoupdate --protocol http2 > /tmp/cloudflared.log 2>&1 &
+
+          # Espera activa con reintento (antes: sleep 12 fijo + un solo grep)
+          TUNNEL_URL=""
+          for i in $(seq 1 30); do
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log 2>/dev/null | head -1 || true)
+            [ -n "$TUNNEL_URL" ] && break
+            sleep 2
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "❌ No se pudo obtener la URL. Log:"; cat /tmp/cloudflared.log; exit 1
+          fi
+
+          echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
+          {
+            echo "## 🚇 Sandbox disponible"
+            echo ""
+            echo "BASE = \`$TUNNEL_URL\` + \`/<SANDBOX_TOKEN>\`"
+            echo ""
+            echo "_El token vive en el secret \`SANDBOX_TOKEN\`; nunca se imprime en logs._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::notice title=Túnel listo::$TUNNEL_URL"
+          echo "================================================"
+          echo "TÚNEL: $TUNNEL_URL"
+          echo "BASE:  $TUNNEL_URL/<TU_TOKEN>"
+          echo "================================================"
+
+      - name: Mantener Sandbox Activo
+        env:
+          SANDBOX_TOKEN: ${{ secrets.SANDBOX_TOKEN }}
+          RUN_MINUTES: ${{ github.event.inputs.run_minutes || '330' }}
+        run: |
+          # Sanitiza y acota el input
+          RUN_MINUTES=$(echo "$RUN_MINUTES" | tr -cd '0-9'); RUN_MINUTES=${RUN_MINUTES:-330}
+          [ "$RUN_MINUTES" -lt 5 ] && RUN_MINUTES=5
+          [ "$RUN_MINUTES" -gt 340 ] && RUN_MINUTES=340
+
+          DEADLINE=$(( $(date +%s) + RUN_MINUTES*60 - 120 ))   # margen 2 min para teardown
+          echo "🟢 Sandbox activo ${RUN_MINUTES} min (apagado limpio ~$(date -u -d @$DEADLINE +%H:%M) UTC)"
+
+          UVICORN_RESTARTS=0
+          TUNNEL_RESTARTS=0
+          HTTP_FAILS=0
+          GEN=1                       # generación de log del túnel (evita re-leer la URL vieja)
+
+          start_uvicorn() {
+            nohup python -m uvicorn server:app --host 0.0.0.0 --port 8000 --workers 1 >> /tmp/uvicorn.log 2>&1 &
+          }
+          start_tunnel() {
+            nohup cloudflared tunnel --url http://localhost:8000 --no-autoupdate --protocol http2 > "/tmp/cloudflared-$1.log" 2>&1 &
+          }
+
+          while true; do
+            sleep 30
+
+            now=$(date +%s)
+            if [ "$now" -ge "$DEADLINE" ]; then
+              echo "⏱️ Vida solicitada agotada (${RUN_MINUTES} min). Apagado ordenado."
+              echo "📊 uvicorn reinicios: $UVICORN_RESTARTS | túnel reinicios: $TUNNEL_RESTARTS | URL final: $TUNNEL_URL"
+              pkill -f "uvicorn server:app" || true
+              pkill -f "cloudflared tunnel" || true
+              exit 0
+            fi
+
+            # Watchdog HTTP: detecta procesos vivos pero colgados
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:8000/$SANDBOX_TOKEN/ping" || true)
+            if [ "$code" = "200" ]; then
+              HTTP_FAILS=0
+            else
+              HTTP_FAILS=$((HTTP_FAILS+1))
+              echo "🩺 ping falló (http=$code, fallos seguidos=$HTTP_FAILS)"
+              if [ "$HTTP_FAILS" -ge 5 ]; then
+                echo "⚠️ 5 pings fallidos seguidos: matando uvicorn para reiniciar"
+                pkill -f "uvicorn server:app" || true
+                HTTP_FAILS=0
+              fi
+            fi
+
+            # Restart uvicorn si el proceso murió
+            if ! pgrep -f "uvicorn server:app" > /dev/null; then
+              UVICORN_RESTARTS=$((UVICORN_RESTARTS+1))
+              echo "⚠️ uvicorn caído → reinicio #$UVICORN_RESTARTS (las sesiones se pierden)"
+              start_uvicorn
+              sleep 3
+            fi
+
+            # Restart cloudflared si murió (la URL CAMBIA)
+            if ! pgrep -f "cloudflared tunnel" > /dev/null; then
+              TUNNEL_RESTARTS=$((TUNNEL_RESTARTS+1))
+              GEN=$((GEN+1))
+              echo "⚠️ cloudflared caído → reinicio #$TUNNEL_RESTARTS. ⚠️ LA URL CAMBIA ⚠️"
+              start_tunnel "$GEN"
+              sleep 8
+              NEW_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "/tmp/cloudflared-$GEN.log" 2>/dev/null | head -1 || true)
+              if [ -n "$NEW_URL" ]; then
+                TUNNEL_URL="$NEW_URL"
+                echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
+                echo "::warning title=URL del túnel CAMBIADA::Nueva BASE: $TUNNEL_URL/<SANDBOX_TOKEN>"
+                echo "🆕 NUEVA URL: $TUNNEL_URL"
+              fi
+            fi
+          done
