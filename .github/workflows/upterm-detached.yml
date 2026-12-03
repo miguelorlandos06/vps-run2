@@ -1,25 +1,54 @@
-name: Debug con upterm (Detached)
+name: sandbox
 on:
   workflow_dispatch:
 
 jobs:
-  debug-session:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 350
+    permissions:
+      contents: read
+
     steps:
       - uses: actions/checkout@v4
-      - name: Iniciar sesión upterm en segundo plano
-        id: upterm
-        uses: owenthereal/action-upterm@v2
-        timeout-minutes: 350
-        with:
-          detached: true
-          limit-access-to-actor: false   # Sin restricción (ver advertencia)
-          wait-timeout-minutes: 10
-      - name: Mostrar datos de conexión
+
+      - name: Instalar dependencias
         run: |
-          echo "=== SSH COMMAND ==="
-          echo "${{ steps.upterm.outputs.ssh-command }}"
-          echo "=== FIN SSH ==="
-      - name: Mantener el runner vivo
-        run: sleep 20700
+          pip install fastapi uvicorn
+          if ! command -v cloudflared &>/dev/null; then
+            curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+              -o /usr/local/bin/cloudflared
+            chmod +x /usr/local/bin/cloudflared
+          fi
+
+      - name: Servidor + túnel
+        env:
+          SANDBOX_TOKEN: ${{ secrets.SANDBOX_TOKEN }}
+        run: |
+          # valida sin imprimir el token
+          if [ -z "$SANDBOX_TOKEN" ] || [ ${#SANDBOX_TOKEN} -lt 32 ]; then
+            echo "ERROR: SANDBOX_TOKEN no configurado o <32 chars"
+            exit 1
+          fi
+          echo "Token OK (${#SANDBOX_TOKEN} chars, oculto)"
+
+          uvicorn server:app --host 0.0.0.0 --port 8000 &
+          SERVER_PID=$!
+          sleep 3
+
+          cloudflared tunnel --url http://localhost:8000 2>&1 | tee tunnel.log &
+          TUNNEL_PID=$!
+
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -n1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+
+          echo "================================================"
+          echo "TUNEL: $URL"
+          echo "El TOKEN NO se muestra. Usa el valor del Secret SANDBOX_TOKEN."
+          echo "BASE:  $URL/<TU_TOKEN>"
+          echo "================================================"
+
+          wait $SERVER_PID
