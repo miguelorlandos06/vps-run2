@@ -21,34 +21,61 @@ jobs:
             chmod +x /usr/local/bin/cloudflared
           fi
 
-      - name: Servidor + túnel
+      - name: Iniciar Servidor Uvicorn
         env:
           SANDBOX_TOKEN: ${{ secrets.SANDBOX_TOKEN }}
         run: |
-          # valida sin imprimir el token
           if [ -z "$SANDBOX_TOKEN" ] || [ ${#SANDBOX_TOKEN} -lt 32 ]; then
             echo "ERROR: SANDBOX_TOKEN no configurado o <32 chars"
             exit 1
           fi
           echo "Token OK (${#SANDBOX_TOKEN} chars, oculto)"
-
-          uvicorn server:app --host 0.0.0.0 --port 8000 &
-          SERVER_PID=$!
+          
+          # Inicia en segundo plano y desvincula del proceso del step
+          nohup uvicorn server:app --host 0.0.0.0 --port 8000 > uvicorn.log 2>&1 &
           sleep 3
+          
+          if ! curl -s http://localhost:8000/ > /dev/null; then
+             echo "El servidor no responde"; cat uvicorn.log; exit 1;
+          fi
+          echo "Servidor iniciado correctamente en el puerto 8000."
 
-          cloudflared tunnel --url http://localhost:8000 2>&1 | tee tunnel.log &
+      - name: Iniciar Cloudflare Tunnel
+        run: |
+          # Inicia en segundo plano
+          nohup cloudflared tunnel --url http://localhost:8000 > tunnel.log 2>&1 &
           TUNNEL_PID=$!
-
+          
+          URL=""
           for i in $(seq 1 30); do
             URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -n1 || true)
-            [ -n "$URL" ] && break
+            if [ -n "$URL" ]; then
+              break
+            fi
             sleep 2
           done
-
+          
+          if [ -z "$URL" ]; then
+            echo "ERROR: No se pudo obtener la URL del túnel"
+            cat tunnel.log
+            exit 1
+          fi
+          
           echo "================================================"
           echo "TUNEL: $URL"
           echo "El TOKEN NO se muestra. Usa el valor del Secret SANDBOX_TOKEN."
           echo "BASE:  $URL/<TU_TOKEN>"
           echo "================================================"
 
-          wait $SERVER_PID
+      - name: Mantener Sandbox Activo
+        run: |
+          # Este paso solo evita que el job termine prematuramente
+          echo "Sandbox listo. Esperando hasta que el job expire o sea cancelado..."
+          while true; do
+            sleep 60
+            # Si el proceso muere, el job fallará
+            if ! pgrep -f "uvicorn server:app" > /dev/null || ! pgrep -f "cloudflared tunnel" > /dev/null; then
+              echo "ERROR: Uvicorn o Cloudflared se detuvieron inesperadamente."
+              exit 1
+            fi
+          done
